@@ -529,3 +529,198 @@ def importar_respaldo_json(
         restaurados += 1
 
     return restaurados
+
+
+def obtener_datos_explorador_historico(
+    carrera: Optional[str] = None,
+    semestre: Optional[str] = None,
+    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+) -> Dict[str, Any]:
+    """
+    Calcula agregaciones históricas para el Explorador Visual filtradas por carrera y/o semestre:
+      - KPIs globales (cortes, grupos, matrícula, ocupación promedio %)
+      - Evolución semestral de Inscritos vs Cupo por carrera
+      - Distribución de ocupación por Turno (M, V, X)
+      - Distribución de ocupación por Semestre del Plan (1° a 8°+)
+      - Top 10 Unidades de Aprendizaje con mayor índice de saturación histórica
+    """
+    init_db(db_path)
+
+    condiciones: List[str] = []
+    params: List[Any] = []
+
+    if carrera and carrera != "Todas":
+        condiciones.append("c.carrera = ?")
+        params.append(carrera.strip().upper())
+    if semestre and semestre != "Todos":
+        condiciones.append("c.semestre = ?")
+        params.append(semestre.strip())
+
+    where_sql = f"WHERE {' AND '.join(condiciones)}" if condiciones else ""
+
+    with get_connection(db_path) as conn:
+        cortes_rows = conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM cortes_historicos c {where_sql}",
+            params,
+        ).fetchone()
+        total_cortes = int(cortes_rows["cnt"]) if cortes_rows else 0
+
+        resumen_row = conn.execute(
+            f"""
+            SELECT
+                COUNT(g.id) AS total_grupos,
+                COALESCE(SUM(g.inscritos), 0) AS total_inscritos,
+                COALESCE(SUM(g.cupo), 0) AS total_cupo
+            FROM grupos_historicos g
+            INNER JOIN cortes_historicos c ON c.id = g.corte_id
+            {where_sql}
+            """,
+            params,
+        ).fetchone()
+
+        total_grupos = int(resumen_row["total_grupos"]) if resumen_row else 0
+        total_inscritos = int(resumen_row["total_inscritos"]) if resumen_row else 0
+        total_cupo = int(resumen_row["total_cupo"]) if resumen_row else 0
+        ocupacion_pct = round((total_inscritos / total_cupo) * 100.0, 1) if total_cupo > 0 else 0.0
+
+        evo_rows = conn.execute(
+            f"""
+            SELECT
+                c.semestre AS semestre,
+                c.carrera AS carrera,
+                SUM(g.inscritos) AS inscritos,
+                SUM(g.cupo) AS cupo
+            FROM grupos_historicos g
+            INNER JOIN cortes_historicos c ON c.id = g.corte_id
+            {where_sql}
+            GROUP BY c.semestre, c.carrera
+            ORDER BY c.semestre ASC, c.carrera ASC
+            """,
+            params,
+        ).fetchall()
+
+        turno_rows = conn.execute(
+            f"""
+            SELECT
+                g.turno AS turno,
+                COUNT(g.id) AS grupos,
+                SUM(g.inscritos) AS inscritos,
+                SUM(g.cupo) AS cupo
+            FROM grupos_historicos g
+            INNER JOIN cortes_historicos c ON c.id = g.corte_id
+            {where_sql}
+            GROUP BY g.turno
+            ORDER BY g.turno ASC
+            """,
+            params,
+        ).fetchall()
+
+        sem_plan_rows = conn.execute(
+            f"""
+            SELECT
+                g.semestre_plan AS semestre_plan,
+                COUNT(g.id) AS grupos,
+                SUM(g.inscritos) AS inscritos,
+                SUM(g.cupo) AS cupo
+            FROM grupos_historicos g
+            INNER JOIN cortes_historicos c ON c.id = g.corte_id
+            {where_sql}
+            GROUP BY g.semestre_plan
+            ORDER BY g.semestre_plan ASC
+            """,
+            params,
+        ).fetchall()
+
+        top_ua_rows = conn.execute(
+            f"""
+            SELECT
+                g.clave_ua AS clave_ua,
+                g.nombre_ua AS nombre_ua,
+                COUNT(g.id) AS grupos,
+                SUM(g.inscritos) AS inscritos,
+                SUM(g.cupo) AS cupo
+            FROM grupos_historicos g
+            INNER JOIN cortes_historicos c ON c.id = g.corte_id
+            {where_sql}
+            GROUP BY g.clave_ua, g.nombre_ua
+            HAVING SUM(g.cupo) > 0
+            ORDER BY (CAST(SUM(g.inscritos) AS REAL) / SUM(g.cupo)) DESC, SUM(g.inscritos) DESC
+            LIMIT 10
+            """,
+            params,
+        ).fetchall()
+
+    evolucion_df = pd.DataFrame(
+        [
+            {
+                "semestre": str(r["semestre"]),
+                "carrera": str(r["carrera"]),
+                "inscritos": int(r["inscritos"]),
+                "cupo": int(r["cupo"]),
+                "ocupacion_pct": round((int(r["inscritos"]) / int(r["cupo"])) * 100.0, 1)
+                if int(r["cupo"]) > 0
+                else 0.0,
+            }
+            for r in evo_rows
+        ]
+    )
+
+    nombres_turno = {"M": "Matutino (M)", "V": "Vespertino (V)", "X": "Mixto / TT (X)"}
+    por_turno_df = pd.DataFrame(
+        [
+            {
+                "turno": str(r["turno"]),
+                "turno_label": nombres_turno.get(str(r["turno"]), str(r["turno"])),
+                "grupos": int(r["grupos"]),
+                "inscritos": int(r["inscritos"]),
+                "cupo": int(r["cupo"]),
+                "ocupacion_pct": round((int(r["inscritos"]) / int(r["cupo"])) * 100.0, 1)
+                if int(r["cupo"]) > 0
+                else 0.0,
+            }
+            for r in turno_rows
+        ]
+    )
+
+    por_semestre_plan_df = pd.DataFrame(
+        [
+            {
+                "semestre_plan": f"{int(r['semestre_plan'])}°",
+                "semestre_num": int(r["semestre_plan"]),
+                "grupos": int(r["grupos"]),
+                "inscritos": int(r["inscritos"]),
+                "cupo": int(r["cupo"]),
+                "ocupacion_pct": round((int(r["inscritos"]) / int(r["cupo"])) * 100.0, 1)
+                if int(r["cupo"]) > 0
+                else 0.0,
+            }
+            for r in sem_plan_rows
+        ]
+    )
+
+    top_saturadas_df = pd.DataFrame(
+        [
+            {
+                "clave_ua": str(r["clave_ua"]),
+                "nombre_ua": str(r["nombre_ua"]),
+                "grupos": int(r["grupos"]),
+                "inscritos": int(r["inscritos"]),
+                "cupo": int(r["cupo"]),
+                "indice_saturacion_pct": round((int(r["inscritos"]) / int(r["cupo"])) * 100.0, 1),
+                "sobrecupo_neto": int(r["inscritos"]) - int(r["cupo"]),
+            }
+            for r in top_ua_rows
+        ]
+    )
+
+    return {
+        "total_cortes": total_cortes,
+        "total_grupos": total_grupos,
+        "total_inscritos": total_inscritos,
+        "total_cupo": total_cupo,
+        "ocupacion_promedio_pct": ocupacion_pct,
+        "evolucion_df": evolucion_df,
+        "por_turno_df": por_turno_df,
+        "por_semestre_plan_df": por_semestre_plan_df,
+        "top_saturadas_df": top_saturadas_df,
+    }

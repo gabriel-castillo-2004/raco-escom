@@ -11,6 +11,7 @@ from core.database import (
     importar_lote_saes,
     importar_respaldo_json,
     listar_cortes_historicos,
+    obtener_datos_explorador_historico,
     obtener_matriz_cobertura,
 )
 from core.models import AccionGrupo, GrupoHistoricoInput, Turno
@@ -268,3 +269,35 @@ def test_exportar_e_importar_respaldo_json_idempotente(tmp_path):
     assert len(cortes_dest) == 2
     cobertura_dest = obtener_matriz_cobertura(db_path=db_destino)
     assert cobertura_dest["cortes_cubiertos"] == 2
+
+
+def test_obtener_datos_explorador_historico_agregaciones_y_filtros(tmp_path):
+    db_file = tmp_path / "raco_exp.db"
+
+    grupos_isc = [
+        GrupoHistoricoInput(clave_ua="C101", nombre_ua="CALCULO", grupo="1CM1", turno=Turno.M, semestre_plan=1, cupo=35, inscritos=38, disponibles=-3),
+        GrupoHistoricoInput(clave_ua="C201", nombre_ua="ESTRUCTURAS", grupo="2CV1", turno=Turno.V, semestre_plan=2, cupo=35, inscritos=20, disponibles=15),
+    ]
+    grupos_lcd = [
+        GrupoHistoricoInput(clave_ua="A101", nombre_ua="CIENCIA DATOS", grupo="1AM1", turno=Turno.M, semestre_plan=1, cupo=30, inscritos=30, disponibles=0),
+    ]
+    guardar_corte_historico("ISC", "2025-1", grupos_isc, db_path=db_file)
+    guardar_corte_historico("LCD", "2026-1", grupos_lcd, db_path=db_file)
+
+    # Sin filtros: 2 cortes, 3 grupos, 88 inscritos, 100 cupo -> 88.0%
+    global_exp = obtener_datos_explorador_historico(db_path=db_file)
+    assert global_exp["total_cortes"] == 2
+    assert global_exp["total_grupos"] == 3
+    assert global_exp["total_inscritos"] == 88
+    assert global_exp["ocupacion_promedio_pct"] == 88.0
+    assert len(global_exp["evolucion_df"]) == 2
+    assert len(global_exp["por_turno_df"]) == 2
+    assert len(global_exp["por_semestre_plan_df"]) == 2
+    assert global_exp["top_saturadas_df"].iloc[0]["clave_ua"] == "C101"
+    assert global_exp["top_saturadas_df"].iloc[0]["indice_saturacion_pct"] == 108.6
+
+    # Filtro por carrera ISC
+    isc_exp = obtener_datos_explorador_historico(carrera="ISC", semestre="Todos", db_path=db_file)
+    assert isc_exp["total_cortes"] == 1
+    assert isc_exp["total_grupos"] == 2
+    assert isc_exp["total_inscritos"] == 58
