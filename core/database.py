@@ -1,0 +1,321 @@
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+import sqlite3
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+from core.models import (
+    CARRERAS_HISTORICAS,
+    SEMESTRES_HISTORICOS,
+    CorteHistoricoInfo,
+    GrupoHistoricoInput,
+    GrupoInput,
+    Turno,
+)
+
+DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "raco_historico.db"
+
+
+@contextmanager
+def get_connection(db_path: Union[str, Path] = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
+    """
+    Context manager que abre una conexión SQLite con llaves foráneas habilitadas,
+    gestiona commit/rollback transaccional y garantiza el cierre explícito del descriptor en Windows.
+    """
+    path_obj = Path(db_path)
+    path_obj.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path_obj))
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def init_db(db_path: Union[str, Path] = DEFAULT_DB_PATH) -> None:
+    """Inicializa el esquema de persistencia histórica en SQLite si no existe."""
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cortes_historicos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                carrera TEXT NOT NULL,
+                semestre TEXT NOT NULL,
+                total_grupos INTEGER NOT NULL,
+                total_inscritos INTEGER NOT NULL,
+                fecha_carga TEXT NOT NULL,
+                UNIQUE(carrera, semestre)
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS grupos_historicos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                corte_id INTEGER NOT NULL,
+                clave_ua TEXT NOT NULL,
+                nombre_ua TEXT NOT NULL,
+                grupo TEXT NOT NULL,
+                turno TEXT NOT NULL,
+                semestre_plan INTEGER NOT NULL,
+                cupo INTEGER NOT NULL,
+                inscritos INTEGER NOT NULL,
+                disponibles INTEGER NOT NULL,
+                FOREIGN KEY (corte_id) REFERENCES cortes_historicos(id) ON DELETE CASCADE
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_grupos_historicos_corte_id
+            ON grupos_historicos(corte_id);
+            """
+        )
+
+
+def dataframe_saes_a_grupos_historicos(df: pd.DataFrame) -> List[GrupoHistoricoInput]:
+    """Convierte el DataFrame producido por `parse_saes_clipboard_text` en modelos `GrupoHistoricoInput`."""
+    if df.empty:
+        return []
+
+    grupos: List[GrupoHistoricoInput] = []
+    for _, row in df.iterrows():
+        turno_val = row["turno"]
+        turno_enum = turno_val if isinstance(turno_val, Turno) else Turno(str(turno_val).strip().upper())
+        grupos.append(
+            GrupoHistoricoInput(
+                clave_ua=str(row["materia_id"]).strip() or "N/D",
+                nombre_ua=str(row["nombre_materia"]).strip(),
+                grupo=str(row["grupo"]).strip(),
+                turno=turno_enum,
+                semestre_plan=int(row["semestre"]),
+                cupo=int(row["cupo"]),
+                inscritos=int(row["inscritos"]),
+                disponibles=int(row["disponibles"]),
+            )
+        )
+    return grupos
+
+
+def guardar_corte_historico(
+    carrera: str,
+    semestre: str,
+    grupos: List[GrupoHistoricoInput],
+    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+) -> int:
+    """
+    Guarda de forma idempotente y transaccional un corte histórico (carrera + semestre).
+    Si ya existe el par (carrera, semestre), reemplaza sus registros anteriores dentro de la misma transacción.
+    """
+    carrera_norm = carrera.strip().upper()
+    semestre_norm = semestre.strip()
+    if not carrera_norm:
+        raise ValueError("La carrera no puede estar vacía.")
+    if not semestre_norm:
+        raise ValueError("El semestre no puede estar vacío.")
+    if not grupos:
+        raise ValueError("Debe proporcionar al menos un grupo para guardar el corte histórico.")
+
+    init_db(db_path)
+
+    total_grupos = len(grupos)
+    total_inscritos = sum(g.inscritos for g in grupos)
+    fecha_carga = datetime.now(ZoneInfo("America/Mexico_City")).isoformat(timespec="seconds")
+
+    with get_connection(db_path) as conn:
+        prev = conn.execute(
+            "SELECT id FROM cortes_historicos WHERE carrera = ? AND semestre = ?",
+            (carrera_norm, semestre_norm),
+        ).fetchone()
+        if prev is not None:
+            conn.execute("DELETE FROM grupos_historicos WHERE corte_id = ?", (prev["id"],))
+            conn.execute("DELETE FROM cortes_historicos WHERE id = ?", (prev["id"],))
+
+        cursor = conn.execute(
+            """
+            INSERT INTO cortes_historicos (carrera, semestre, total_grupos, total_inscritos, fecha_carga)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (carrera_norm, semestre_norm, total_grupos, total_inscritos, fecha_carga),
+        )
+        corte_id = int(cursor.lastrowid)
+
+        filas_grupos = [
+            (
+                corte_id,
+                g.clave_ua,
+                g.nombre_ua,
+                g.grupo,
+                g.turno.value,
+                g.semestre_plan,
+                g.cupo,
+                g.inscritos,
+                g.disponibles,
+            )
+            for g in grupos
+        ]
+        conn.executemany(
+            """
+            INSERT INTO grupos_historicos (
+                corte_id, clave_ua, nombre_ua, grupo, turno,
+                semestre_plan, cupo, inscritos, disponibles
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            filas_grupos,
+        )
+
+    return corte_id
+
+
+def listar_cortes_historicos(db_path: Union[str, Path] = DEFAULT_DB_PATH) -> List[CorteHistoricoInfo]:
+    """Lista todos los cortes históricos guardados ordenados del semestre más reciente al más antiguo."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, carrera, semestre, total_grupos, total_inscritos, fecha_carga
+            FROM cortes_historicos
+            ORDER BY semestre DESC, carrera ASC
+            """
+        ).fetchall()
+
+    return [
+        CorteHistoricoInfo(
+            id=int(row["id"]),
+            carrera=str(row["carrera"]),
+            semestre=str(row["semestre"]),
+            total_grupos=int(row["total_grupos"]),
+            total_inscritos=int(row["total_inscritos"]),
+            fecha_carga=str(row["fecha_carga"]),
+        )
+        for row in rows
+    ]
+
+
+def cargar_grupos_corte(
+    corte_id: int,
+    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+) -> Tuple[CorteHistoricoInfo, List[GrupoInput], Dict[Tuple[str, Turno], int]]:
+    """
+    Recupera un corte guardado y transforma sus grupos en `GrupoInput` + `demanda_agregada`
+    listos para alimentar el motor `rules.py`.
+    """
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        corte_row = conn.execute(
+            """
+            SELECT id, carrera, semestre, total_grupos, total_inscritos, fecha_carga
+            FROM cortes_historicos
+            WHERE id = ?
+            """,
+            (corte_id,),
+        ).fetchone()
+
+        if corte_row is None:
+            raise ValueError(f"No se encontró el corte histórico con id={corte_id}.")
+
+        grupos_rows = conn.execute(
+            """
+            SELECT clave_ua, nombre_ua, grupo, turno, semestre_plan, cupo, inscritos, disponibles
+            FROM grupos_historicos
+            WHERE corte_id = ?
+            ORDER BY semestre_plan ASC, grupo ASC
+            """,
+            (corte_id,),
+        ).fetchall()
+
+    corte_info = CorteHistoricoInfo(
+        id=int(corte_row["id"]),
+        carrera=str(corte_row["carrera"]),
+        semestre=str(corte_row["semestre"]),
+        total_grupos=int(corte_row["total_grupos"]),
+        total_inscritos=int(corte_row["total_inscritos"]),
+        fecha_carga=str(corte_row["fecha_carga"]),
+    )
+
+    grupos_input: List[GrupoInput] = []
+    demanda_agregada: Dict[Tuple[str, Turno], int] = {}
+
+    for row in grupos_rows:
+        cupo = int(row["cupo"])
+        inscritos = int(row["inscritos"])
+        disponibles = int(row["disponibles"])
+        demanda_final = max(inscritos, cupo - disponibles)
+        turno_enum = Turno(str(row["turno"]).upper())
+
+        g_obj = GrupoInput(
+            materia=str(row["nombre_ua"]).strip(),
+            grupo=str(row["grupo"]).strip(),
+            turno=turno_enum,
+            cupo_max=cupo,
+            inscritos_actuales=inscritos,
+            demanda_estimada=demanda_final,
+            materia_id=str(row["clave_ua"]).strip(),
+            semestre=int(row["semestre_plan"]),
+            carrera=corte_info.carrera,
+        )
+        grupos_input.append(g_obj)
+        key = (g_obj.materia, g_obj.turno)
+        demanda_agregada[key] = demanda_agregada.get(key, 0) + g_obj.demanda_estimada
+
+    return corte_info, grupos_input, demanda_agregada
+
+
+def eliminar_corte_historico(corte_id: int, db_path: Union[str, Path] = DEFAULT_DB_PATH) -> bool:
+    """Elimina un corte histórico y sus grupos asociados por ID. Retorna True si existía."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        conn.execute("DELETE FROM grupos_historicos WHERE corte_id = ?", (corte_id,))
+        cursor = conn.execute("DELETE FROM cortes_historicos WHERE id = ?", (corte_id,))
+        return cursor.rowcount > 0
+
+
+def obtener_matriz_cobertura(
+    carreras: Optional[List[str]] = None,
+    semestres: Optional[List[str]] = None,
+    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+) -> Dict[str, Any]:
+    """
+    Calcula el reporte de cobertura de semestres por carrera (Semestre × Carrera).
+    Retorna métricas resumen, la matriz visual en DataFrame y el listado detallado de cortes.
+    """
+    carreras_objetivo = carreras or CARRERAS_HISTORICAS
+    semestres_objetivo = semestres or SEMESTRES_HISTORICOS
+    cortes = listar_cortes_historicos(db_path)
+
+    mapa_cortes: Dict[Tuple[str, str], CorteHistoricoInfo] = {
+        (c.semestre, c.carrera): c for c in cortes
+    }
+
+    filas_matriz: List[Dict[str, str]] = []
+    cubiertos_en_matriz = 0
+
+    for sem in semestres_objetivo:
+        fila: Dict[str, str] = {"Semestre": sem}
+        for car in carreras_objetivo:
+            corte = mapa_cortes.get((sem, car))
+            if corte is not None:
+                fila[car] = f"✅ Cubierto ({corte.total_grupos} grupos)"
+                cubiertos_en_matriz += 1
+            else:
+                fila[car] = "⏳ Pendiente"
+        filas_matriz.append(fila)
+
+    total_esperados = len(semestres_objetivo) * len(carreras_objetivo)
+    pendientes = max(0, total_esperados - cubiertos_en_matriz)
+    porcentaje = (cubiertos_en_matriz / total_esperados * 100.0) if total_esperados > 0 else 0.0
+
+    return {
+        "cortes_cubiertos": cubiertos_en_matriz,
+        "total_esperados": total_esperados,
+        "cortes_pendientes": pendientes,
+        "porcentaje_cobertura": round(porcentaje, 1),
+        "matriz_df": pd.DataFrame(filas_matriz),
+        "detalle_cortes": cortes,
+    }
