@@ -1,11 +1,14 @@
 from contextlib import contextmanager
 from datetime import datetime
+import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+from pydantic import ValidationError
 
 from core.models import (
     CARRERAS_HISTORICAS,
@@ -15,6 +18,7 @@ from core.models import (
     GrupoInput,
     Turno,
 )
+from core.parser import parse_saes_clipboard_text
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "raco_historico.db"
 
@@ -319,3 +323,209 @@ def obtener_matriz_cobertura(
         "matriz_df": pd.DataFrame(filas_matriz),
         "detalle_cortes": cortes,
     }
+
+
+_BLOQUE_HEADER_REGEX = re.compile(r"^===\s*([^|\n]+?)\s*\|\s*([^|\n]+?)\s*===\s*$")
+
+
+def importar_lote_saes(
+    contenido_texto: str,
+    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+) -> List[Dict[str, Any]]:
+    """
+    Importa un archivo o lote de texto multi-semestre/multi-carrera delimitado por encabezados:
+        === CARRERA | SEMESTRE ===   (ej. === IIA | 2025-2 ===)
+
+    Procesa cada bloque de forma aislada: si un bloque está vacío o falla su validación,
+    registra estatus='error' sin abortar los demás bloques.
+    """
+    if not contenido_texto or not contenido_texto.strip():
+        return []
+
+    bloques: List[Tuple[str, str, str]] = []
+    carrera_actual: Optional[str] = None
+    semestre_actual: Optional[str] = None
+    lineas_actuales: List[str] = []
+
+    for linea in contenido_texto.splitlines():
+        match = _BLOQUE_HEADER_REGEX.match(linea.strip())
+        if match:
+            if carrera_actual is not None and semestre_actual is not None:
+                bloques.append((carrera_actual, semestre_actual, "\n".join(lineas_actuales)))
+            carrera_actual = match.group(1).strip().upper()
+            semestre_actual = match.group(2).strip()
+            lineas_actuales = []
+        elif carrera_actual is not None:
+            lineas_actuales.append(linea)
+
+    if carrera_actual is not None and semestre_actual is not None:
+        bloques.append((carrera_actual, semestre_actual, "\n".join(lineas_actuales)))
+
+    resultados: List[Dict[str, Any]] = []
+
+    for carrera, semestre, texto_bloque in bloques:
+        if carrera not in CARRERAS_HISTORICAS:
+            resultados.append(
+                {
+                    "carrera": carrera,
+                    "semestre": semestre,
+                    "estatus": "error",
+                    "grupos": 0,
+                    "inscritos": 0,
+                    "detalle": f"Carrera '{carrera}' no permitida (esperadas: {CARRERAS_HISTORICAS}).",
+                }
+            )
+            continue
+
+        if semestre not in SEMESTRES_HISTORICOS:
+            resultados.append(
+                {
+                    "carrera": carrera,
+                    "semestre": semestre,
+                    "estatus": "error",
+                    "grupos": 0,
+                    "inscritos": 0,
+                    "detalle": f"Semestre '{semestre}' fuera de rango (esperados: {SEMESTRES_HISTORICOS}).",
+                }
+            )
+            continue
+
+        try:
+            df_bloque = parse_saes_clipboard_text(texto_bloque)
+            if df_bloque.empty:
+                resultados.append(
+                    {
+                        "carrera": carrera,
+                        "semestre": semestre,
+                        "estatus": "error",
+                        "grupos": 0,
+                        "inscritos": 0,
+                        "detalle": "Bloque vacío o sin filas válidas con formato SAES.",
+                    }
+                )
+                continue
+
+            grupos_hist = dataframe_saes_a_grupos_historicos(df_bloque)
+            corte_id = guardar_corte_historico(
+                carrera=carrera,
+                semestre=semestre,
+                grupos=grupos_hist,
+                db_path=db_path,
+            )
+            total_inscritos = sum(g.inscritos for g in grupos_hist)
+            resultados.append(
+                {
+                    "carrera": carrera,
+                    "semestre": semestre,
+                    "estatus": "ok",
+                    "grupos": len(grupos_hist),
+                    "inscritos": total_inscritos,
+                    "detalle": f"Guardado correctamente (ID #{corte_id}).",
+                }
+            )
+        except (ValidationError, ValueError, Exception) as exc:
+            resultados.append(
+                {
+                    "carrera": carrera,
+                    "semestre": semestre,
+                    "estatus": "error",
+                    "grupos": 0,
+                    "inscritos": 0,
+                    "detalle": str(exc),
+                }
+            )
+
+    return resultados
+
+
+def exportar_respaldo_json(db_path: Union[str, Path] = DEFAULT_DB_PATH) -> str:
+    """Exporta todos los cortes históricos y sus grupos a una cadena JSON UTF-8 portable."""
+    init_db(db_path)
+    cortes = listar_cortes_historicos(db_path)
+    cortes_payload: List[Dict[str, Any]] = []
+
+    with get_connection(db_path) as conn:
+        for corte in cortes:
+            rows = conn.execute(
+                """
+                SELECT clave_ua, nombre_ua, grupo, turno, semestre_plan, cupo, inscritos, disponibles
+                FROM grupos_historicos
+                WHERE corte_id = ?
+                ORDER BY semestre_plan ASC, grupo ASC
+                """,
+                (corte.id,),
+            ).fetchall()
+
+            cortes_payload.append(
+                {
+                    "carrera": corte.carrera,
+                    "semestre": corte.semestre,
+                    "fecha_carga": corte.fecha_carga,
+                    "grupos": [
+                        {
+                            "clave_ua": str(r["clave_ua"]),
+                            "nombre_ua": str(r["nombre_ua"]),
+                            "grupo": str(r["grupo"]),
+                            "turno": str(r["turno"]),
+                            "semestre_plan": int(r["semestre_plan"]),
+                            "cupo": int(r["cupo"]),
+                            "inscritos": int(r["inscritos"]),
+                            "disponibles": int(r["disponibles"]),
+                        }
+                        for r in rows
+                    ],
+                }
+            )
+
+    respaldo = {
+        "version": 1,
+        "exported_at": datetime.now(ZoneInfo("America/Mexico_City")).isoformat(timespec="seconds"),
+        "cortes": cortes_payload,
+    }
+    return json.dumps(respaldo, ensure_ascii=False, indent=2)
+
+
+def importar_respaldo_json(
+    contenido_json: str,
+    db_path: Union[str, Path] = DEFAULT_DB_PATH,
+) -> int:
+    """
+    Restaura de forma idempotente un respaldo JSON generado por `exportar_respaldo_json`.
+    Retorna el número de cortes restaurados.
+    """
+    if not contenido_json or not contenido_json.strip():
+        raise ValueError("El archivo de respaldo JSON está vacío.")
+
+    try:
+        data = json.loads(contenido_json)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"El archivo no contiene JSON válido: {exc}") from exc
+
+    if not isinstance(data, dict) or not isinstance(data.get("cortes"), list):
+        raise ValueError("Estructura de respaldo inválida: se esperaba la clave 'cortes' como lista.")
+
+    restaurados = 0
+    for item in data["cortes"]:
+        carrera = str(item.get("carrera", "")).strip().upper()
+        semestre = str(item.get("semestre", "")).strip()
+        grupos_raw = item.get("grupos", [])
+        if not carrera or not semestre or not grupos_raw:
+            continue
+
+        grupos_objs = [
+            GrupoHistoricoInput(
+                clave_ua=str(g["clave_ua"]),
+                nombre_ua=str(g["nombre_ua"]),
+                grupo=str(g["grupo"]),
+                turno=Turno(str(g["turno"]).upper()),
+                semestre_plan=int(g["semestre_plan"]),
+                cupo=int(g["cupo"]),
+                inscritos=int(g["inscritos"]),
+                disponibles=int(g["disponibles"]),
+            )
+            for g in grupos_raw
+        ]
+        guardar_corte_historico(carrera=carrera, semestre=semestre, grupos=grupos_objs, db_path=db_path)
+        restaurados += 1
+
+    return restaurados

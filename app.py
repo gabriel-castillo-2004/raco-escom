@@ -18,7 +18,7 @@ import core.rules
 if (
     not hasattr(core.parser, "generar_plantilla_excel")
     or not hasattr(core.rules, "evaluar_semaforo_tiras")
-    or not hasattr(core.database, "guardar_corte_historico")
+    or not hasattr(core.database, "importar_lote_saes")
 ):
     importlib.reload(core.models)
     importlib.reload(core.parser)
@@ -34,7 +34,10 @@ from core.database import (
     cargar_grupos_corte,
     dataframe_saes_a_grupos_historicos,
     eliminar_corte_historico,
+    exportar_respaldo_json,
     guardar_corte_historico,
+    importar_lote_saes,
+    importar_respaldo_json,
     init_db,
     listar_cortes_historicos,
     obtener_matriz_cobertura,
@@ -1111,6 +1114,143 @@ with tab_historico:
     if st.session_state.get("hist_flash_msg"):
         st.success(st.session_state.pop("hist_flash_msg"))
 
+    with st.expander("⚡ Carga Masiva Express desde SAES (Todos los semestres y carreras en 1 paso)", expanded=False):
+        st.markdown(
+            "1. Entra a `https://saes.escom.ipn.mx/Academica/Ocupabilidad_grupos.aspx` con tu sesión iniciada.\n"
+            "2. Marca **Periodo Escolar Anterior** para habilitar los periodos históricos.\n"
+            "3. Abre la Consola del navegador (`F12` → **Console**), pega el siguiente script y presiona `Enter`. "
+            "Al finalizar se descargará automáticamente `saes_historicos_raco.txt`."
+        )
+
+        js_extractor_saes = """(async () => {
+  const form = document.querySelector('form#aspnetForm') || document.forms[0];
+  if (!form) { console.error('No se encontró el formulario ASP.NET del SAES.'); return; }
+
+  const selects = Array.from(form.querySelectorAll('select'));
+  const selCarrera = selects.find(s => Array.from(s.options).some(o => /SISTEMAS|CIENCIA DE DATOS|INTELIGENCIA ARTIFICIAL/i.test(o.text)));
+  const selPeriodo = selects.find(s => Array.from(s.options).some(o => /^202[4-6][12]$/.test((o.value || o.text).trim())));
+  const selPlan = selects.find(s => Array.from(s.options).some(o => /PLAN\\s*20|\\b20\\b/i.test(o.text)));
+
+  if (!selCarrera || !selPeriodo) {
+    console.error('Marca primero "Periodo Escolar Anterior" en la página del SAES.');
+    return;
+  }
+
+  const carreras = [
+    { codigo: 'ISC', regex: /SISTEMAS COMPUTACIONALES/i },
+    { codigo: 'IIA', regex: /INTELIGENCIA ARTIFICIAL/i },
+    { codigo: 'LCD', regex: /CIENCIA DE DATOS/i },
+  ];
+  const periodos = [
+    { saes: '20241', raco: '2024-1' }, { saes: '20242', raco: '2024-2' },
+    { saes: '20251', raco: '2025-1' }, { saes: '20252', raco: '2025-2' },
+    { saes: '20261', raco: '2026-1' }, { saes: '20262', raco: '2026-2' },
+  ];
+
+  const decodificar = (buf, contentType) => {
+    const m = (contentType || '').match(/charset=([^;\\s]+)/i);
+    const enc = m ? m[1].toLowerCase() : 'windows-1252';
+    let txt = new TextDecoder(enc === 'utf8' ? 'utf-8' : enc).decode(buf);
+    if (/charset=utf-8/i.test(txt) && !enc.includes('utf')) {
+      txt = new TextDecoder('utf-8').decode(buf);
+    }
+    return txt;
+  };
+
+  let docActual = document;
+  const postback = async (targetName, overrides = {}) => {
+    const fd = new FormData();
+    docActual.querySelectorAll('input, select').forEach(el => {
+      if (!el.name) return;
+      if ((el.type === 'radio' || el.type === 'checkbox') && !el.checked) return;
+      fd.set(el.name, overrides[el.name] !== undefined ? overrides[el.name] : (el.value || ''));
+    });
+    fd.set('__EVENTTARGET', targetName);
+    fd.set('__EVENTARGUMENT', '');
+    const res = await fetch(form.action || window.location.href, {
+      method: 'POST',
+      body: new URLSearchParams(fd),
+      credentials: 'include',
+    });
+    const html = decodificar(await res.arrayBuffer(), res.headers.get('content-type'));
+    docActual = new DOMParser().parseFromString(html, 'text/html');
+    return docActual;
+  };
+
+  const salida = [];
+  for (const car of carreras) {
+    const optCar = Array.from(selCarrera.options).find(o => car.regex.test(o.text));
+    if (!optCar) continue;
+    await postback(selCarrera.name, { [selCarrera.name]: optCar.value });
+
+    const curSelects = Array.from(docActual.querySelectorAll('select'));
+    const curPlan = curSelects.find(s => Array.from(s.options).some(o => /PLAN\\s*20|\\b20\\b/i.test(o.text)));
+    const optPlan20 = curPlan ? Array.from(curPlan.options).find(o => /PLAN\\s*20|\\b20\\b/i.test(o.text)) : null;
+
+    for (const per of periodos) {
+      const curPer = Array.from(docActual.querySelectorAll('select')).find(s => s.name === selPeriodo.name);
+      const optPer = curPer ? Array.from(curPer.options).find(o => o.value.trim() === per.saes || o.text.trim() === per.saes) : null;
+      if (!optPer) continue;
+
+      const ov = { [selCarrera.name]: optCar.value, [selPeriodo.name]: optPer.value };
+      if (curPlan && optPlan20) ov[curPlan.name] = optPlan20.value;
+      await postback(selPeriodo.name, ov);
+
+      const tabla = Array.from(docActual.querySelectorAll('table')).find(t => /Grupo/i.test(t.innerText) && /Inscritos/i.test(t.innerText));
+      if (!tabla) continue;
+      const filas = Array.from(tabla.querySelectorAll('tr')).slice(1).map(tr =>
+        Array.from(tr.querySelectorAll('td')).map(td => td.innerText.trim()).join('\\t')
+      ).filter(Boolean);
+
+      if (filas.length > 0) {
+        salida.push(`=== ${car.codigo} | ${per.raco} ===\\n` + filas.join('\\n'));
+        console.log(`✔ ${car.codigo} ${per.raco}: ${filas.length} grupos`);
+      }
+    }
+  }
+
+  const blob = new Blob([salida.join('\\n\\n')], { type: 'text/plain;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'saes_historicos_raco.txt';
+  a.click();
+  console.log('Descarga completada: saes_historicos_raco.txt');
+})();"""
+        st.code(js_extractor_saes, language="javascript")
+
+        bulk_file = st.file_uploader(
+            "Subir archivo saes_historicos_raco.txt",
+            type=["txt"],
+            key="bulk_saes_uploader",
+        )
+        if st.button(
+            "🚀 Procesar e Importar Todo",
+            type="primary",
+            disabled=(bulk_file is None),
+            key="btn_bulk_import",
+        ):
+            raw_bytes = bulk_file.getvalue()
+            try:
+                contenido_lote = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                contenido_lote = raw_bytes.decode("cp1252", errors="replace")
+
+            resultados_lote = importar_lote_saes(contenido_lote)
+            st.session_state["bulk_import_results"] = resultados_lote
+            ok_count = sum(1 for r in resultados_lote if r["estatus"] == "ok")
+            st.session_state["hist_flash_msg"] = (
+                f"⚡ Carga masiva finalizada: **{ok_count}** de **{len(resultados_lote)}** bloques importados correctamente."
+            )
+            st.rerun()
+
+        if st.session_state.get("bulk_import_results"):
+            st.markdown("##### Resumen de la última Carga Masiva")
+            st.dataframe(
+                pd.DataFrame(st.session_state["bulk_import_results"]),
+                use_container_width=True,
+                hide_index=True,
+            )
+
     col_hist_car, col_hist_sem = st.columns(2)
     with col_hist_car:
         carrera_hist = st.selectbox(
@@ -1223,6 +1363,43 @@ with tab_historico:
 
     st.markdown("##### Matriz Visual de Cobertura (Semestre × Carrera)")
     st.dataframe(cobertura["matriz_df"], use_container_width=True, hide_index=True)
+
+    st.markdown("##### Respaldo y Restauración Portable (.json)")
+    col_bk_down, col_bk_up, col_bk_btn = st.columns([1.2, 1.8, 1])
+    with col_bk_down:
+        st.write("")
+        st.download_button(
+            label="💾 Descargar respaldo (.json)",
+            data=exportar_respaldo_json().encode("utf-8"),
+            file_name="raco_historico_backup.json",
+            mime="application/json",
+            use_container_width=True,
+            key="btn_descargar_respaldo_json",
+        )
+    with col_bk_up:
+        backup_json_file = st.file_uploader(
+            "Restaurar respaldo (.json)",
+            type=["json"],
+            key="backup_json_uploader",
+            label_visibility="collapsed",
+        )
+    with col_bk_btn:
+        st.write("")
+        if st.button(
+            "♻️ Restaurar JSON",
+            disabled=(backup_json_file is None),
+            use_container_width=True,
+            key="btn_restaurar_respaldo_json",
+        ):
+            try:
+                json_text = backup_json_file.getvalue().decode("utf-8")
+                num_restaurados = importar_respaldo_json(json_text)
+                st.session_state["hist_flash_msg"] = (
+                    f"♻️ Respaldo restaurado: **{num_restaurados}** corte(s) histórico(s) cargado(s) en SQLite."
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"❌ Error al restaurar respaldo JSON: {exc}")
 
     st.markdown("##### Cortes Guardados en Base Histórica")
     detalle_cortes = cobertura["detalle_cortes"]

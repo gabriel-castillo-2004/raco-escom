@@ -6,7 +6,10 @@ from core.database import (
     cargar_grupos_corte,
     dataframe_saes_a_grupos_historicos,
     eliminar_corte_historico,
+    exportar_respaldo_json,
     guardar_corte_historico,
+    importar_lote_saes,
+    importar_respaldo_json,
     listar_cortes_historicos,
     obtener_matriz_cobertura,
 )
@@ -194,3 +197,65 @@ def test_aislamiento_estricto_entre_carreras_mismo_semestre(tmp_path):
     assert grupos_isc[0].materia == "CALCULO"
     assert grupos_iia[0].materia == "ESTADISTICA"
     assert grupos_lcd[0].materia == "DATOS"
+
+
+def test_importar_lote_saes_multicarrera_y_aislamiento_errores(tmp_path):
+    db_file = tmp_path / "raco_lote.db"
+
+    lote = (
+        "=== ISC | 2025-1 ===\n"
+        "1CM1\tC101\tFUNDAMENTOS DE PROGRAMACION\t1\t35\t35\t0\n"
+        "2CM1\tC201\tESTRUCTURAS DE DATOS\t2\t35\t38\t-3\n\n"
+        "=== IIA | 2025-2 ===\n"
+        "ESTE BLOQUE NO TIENE FILAS VALIDAS\n\n"
+        "=== CARRERA_INVALIDA | 2025-2 ===\n"
+        "1XM1\tX101\tMATERIA X\t1\t30\t20\t10\n\n"
+        "=== LCD | 2026-1 ===\n"
+        "1AM1\tA101\tINTRODUCCION A LA CIENCIA DE DATOS\t1\t33\t30\t3\n"
+    )
+
+    resultados = importar_lote_saes(lote, db_path=db_file)
+    assert len(resultados) == 4
+
+    ok_bloques = [r for r in resultados if r["estatus"] == "ok"]
+    err_bloques = [r for r in resultados if r["estatus"] == "error"]
+    assert len(ok_bloques) == 2
+    assert len(err_bloques) == 2
+
+    assert ok_bloques[0]["carrera"] == "ISC"
+    assert ok_bloques[0]["semestre"] == "2025-1"
+    assert ok_bloques[0]["grupos"] == 2
+    assert ok_bloques[0]["inscritos"] == 73
+
+    assert ok_bloques[1]["carrera"] == "LCD"
+    assert ok_bloques[1]["semestre"] == "2026-1"
+    assert ok_bloques[1]["grupos"] == 1
+    assert ok_bloques[1]["inscritos"] == 30
+
+    cobertura = obtener_matriz_cobertura(db_path=db_file)
+    assert cobertura["cortes_cubiertos"] == 2
+
+
+def test_exportar_e_importar_respaldo_json_idempotente(tmp_path):
+    db_origen = tmp_path / "raco_origen.db"
+    db_destino = tmp_path / "raco_destino.db"
+
+    guardar_corte_historico("ISC", "2024-1", _sample_grupos_historicos(), db_path=db_origen)
+    guardar_corte_historico("LCD", "2026-2", [_sample_grupos_historicos()[0]], db_path=db_origen)
+
+    json_backup = exportar_respaldo_json(db_path=db_origen)
+    assert '"ISC"' in json_backup
+    assert '"2026-2"' in json_backup
+
+    # Restaurar en base nueva
+    restaurados_1 = importar_respaldo_json(json_backup, db_path=db_destino)
+    assert restaurados_1 == 2
+
+    # Re-importar debe ser idempotente (sin duplicar cortes ni grupos)
+    restaurados_2 = importar_respaldo_json(json_backup, db_path=db_destino)
+    assert restaurados_2 == 2
+
+    cortes_dest = listar_cortes_historicos(db_path=db_destino)
+    assert len(cortes_dest) == 2
+    cobertura_dest = obtener_matriz_cobertura(db_path=db_destino)
+    assert cobertura_dest["cortes_cubiertos"] == 2
