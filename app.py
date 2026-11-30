@@ -1126,10 +1126,15 @@ with tab_historico:
   const form = document.querySelector('form#aspnetForm') || document.forms[0];
   if (!form) { console.error('No se encontró el formulario ASP.NET del SAES.'); return; }
 
+  const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim().toUpperCase();
+  const esPlan20 = (o) => {
+    const t = clean(o.text);
+    return t === 'PLAN 20' || (t.includes('PLAN 20') && !t.includes('2009'));
+  };
+
   const selects = Array.from(form.querySelectorAll('select'));
-  const selCarrera = selects.find(s => Array.from(s.options).some(o => /SISTEMAS|CIENCIA DE DATOS|INTELIGENCIA ARTIFICIAL/i.test(o.text)));
-  const selPeriodo = selects.find(s => Array.from(s.options).some(o => /^202[4-6][12]$/.test((o.value || o.text).trim())));
-  const selPlan = selects.find(s => Array.from(s.options).some(o => /PLAN\\s*20|\\b20\\b/i.test(o.text)));
+  const selCarrera = selects.find(s => Array.from(s.options).some(o => /SIS\\.?\\s*COMPUTACIONALES|SISTEMAS|CIENCIA DE DATOS|INTELIGENCIA ARTIFICIAL/i.test(o.text)));
+  const selPeriodo = selects.find(s => Array.from(s.options).some(o => /^202[1-6][12]$/.test((o.value || o.text).trim())));
 
   if (!selCarrera || !selPeriodo) {
     console.error('Marca primero "Periodo Escolar Anterior" en la página del SAES.');
@@ -1137,11 +1142,14 @@ with tab_historico:
   }
 
   const carreras = [
-    { codigo: 'ISC', regex: /SISTEMAS COMPUTACIONALES/i },
+    { codigo: 'ISC', regex: /SIS\\.\\s*COMPUTACIONALES|SISTEMAS COMPUTACIONALES/i },
     { codigo: 'IIA', regex: /INTELIGENCIA ARTIFICIAL/i },
     { codigo: 'LCD', regex: /CIENCIA DE DATOS/i },
   ];
   const periodos = [
+    { saes: '20211', raco: '2021-1' }, { saes: '20212', raco: '2021-2' },
+    { saes: '20221', raco: '2022-1' }, { saes: '20222', raco: '2022-2' },
+    { saes: '20231', raco: '2023-1' }, { saes: '20232', raco: '2023-2' },
     { saes: '20241', raco: '2024-1' }, { saes: '20242', raco: '2024-2' },
     { saes: '20251', raco: '2025-1' }, { saes: '20252', raco: '2025-2' },
     { saes: '20261', raco: '2026-1' }, { saes: '20262', raco: '2026-2' },
@@ -1184,8 +1192,8 @@ with tab_historico:
     await postback(selCarrera.name, { [selCarrera.name]: optCar.value });
 
     const curSelects = Array.from(docActual.querySelectorAll('select'));
-    const curPlan = curSelects.find(s => Array.from(s.options).some(o => /PLAN\\s*20|\\b20\\b/i.test(o.text)));
-    const optPlan20 = curPlan ? Array.from(curPlan.options).find(o => /PLAN\\s*20|\\b20\\b/i.test(o.text)) : null;
+    const curPlan = curSelects.find(s => Array.from(s.options).some(esPlan20));
+    const optPlan20 = curPlan ? Array.from(curPlan.options).find(esPlan20) : null;
 
     for (const per of periodos) {
       const curPer = Array.from(docActual.querySelectorAll('select')).find(s => s.name === selPeriodo.name);

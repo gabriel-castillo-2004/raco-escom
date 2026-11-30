@@ -83,8 +83,8 @@ def test_obtener_matriz_cobertura_y_cargar_grupos_corte(tmp_path):
 
     cobertura = obtener_matriz_cobertura(db_path=db_file)
     assert cobertura["cortes_cubiertos"] == 1
-    assert cobertura["total_esperados"] == 18  # 6 semestres x 3 carreras
-    assert cobertura["cortes_pendientes"] == 17
+    assert cobertura["total_esperados"] == 36  # 12 semestres x 3 carreras
+    assert cobertura["cortes_pendientes"] == 35
 
     matriz = cobertura["matriz_df"]
     fila_2026_1 = matriz[matriz["Semestre"] == "2026-1"].iloc[0]
@@ -117,7 +117,7 @@ def test_eliminar_corte_historico_limpia_grupos_y_cobertura(tmp_path):
 
     cobertura = obtener_matriz_cobertura(db_path=db_file)
     assert cobertura["cortes_cubiertos"] == 0
-    assert cobertura["cortes_pendientes"] == 18
+    assert cobertura["cortes_pendientes"] == 36
 
 
 def test_entradas_invalidas_y_corte_inexistente_lanzan_value_error(tmp_path):
@@ -232,8 +232,17 @@ def test_importar_lote_saes_multicarrera_y_aislamiento_errores(tmp_path):
     assert ok_bloques[1]["grupos"] == 1
     assert ok_bloques[1]["inscritos"] == 30
 
+    # Validar soporte de ventana ampliada desde 2021-1
+    res_2021 = importar_lote_saes(
+        "=== ISC | 2021-1 ===\n1CM1\tC101\tCALCULO\t1\t35\t32\t3\n",
+        db_path=db_file,
+    )
+    assert len(res_2021) == 1
+    assert res_2021[0]["estatus"] == "ok"
+
     cobertura = obtener_matriz_cobertura(db_path=db_file)
-    assert cobertura["cortes_cubiertos"] == 2
+    assert cobertura["cortes_cubiertos"] == 3
+    assert cobertura["total_esperados"] == 36
 
 
 def test_exportar_e_importar_respaldo_json_idempotente(tmp_path):
